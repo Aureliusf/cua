@@ -38,7 +38,7 @@ use std::time::Instant;
 /// can nest deeply; 25 covers realistic app chrome without exploding on
 /// pathological trees (mirrors Swift reference implementation).
 ///
-/// Callers can override per-call via `walk_tree`'s `max_depth` parameter to
+/// Callers can override per-call via `walk_tree_reaching`'s `max_depth` to
 /// trade fidelity for context-window budget on AX-heavy apps (Electron,
 /// Obsidian and other large web apps).
 pub const DEFAULT_MAX_DEPTH: usize = 25;
@@ -49,7 +49,7 @@ pub const DEFAULT_MAX_DEPTH: usize = 25;
 /// When the cap is hit the walk stops early and the partial tree is returned
 /// with a warning line appended (mirrors Swift reference implementation).
 ///
-/// Callers can override per-call via `walk_tree`'s `max_elements` parameter
+/// Callers can override per-call via the walk budget's `max_elements`
 /// for large accessibility trees.
 pub const DEFAULT_MAX_ELEMENTS: usize = 2_000;
 
@@ -416,7 +416,7 @@ impl AXEnumerationSummary {
 
 /// Walk the AX tree of `pid`, optionally filtered to a specific window.
 ///
-/// `window_id` — when Some, only the AXWindow matching that CGWindowID is
+/// `window`: when Some, only the AXWindow matching that CGWindowID is
 /// walked (plus non-window children like the menu bar). When None, all
 /// top-level children are walked.
 ///
@@ -426,61 +426,15 @@ impl AXEnumerationSummary {
 /// state. Without this union, Safari / any backgrounded app returns an
 /// empty tree.
 ///
-/// # Safety
-/// Calls macOS AX API. Must be called on a thread that has a CF run loop.
-pub fn walk_tree(pid: i32, window_id: Option<u32>, query: Option<&str>) -> TreeWalkResult {
-    walk_tree_bounded(
-        pid,
-        window_id,
-        query,
-        DEFAULT_MAX_ELEMENTS,
-        DEFAULT_MAX_DEPTH,
-    )
-}
-
-/// Walk the AX tree with caller-supplied caps. See [`walk_tree`] for the
-/// common case (defaults apply). `max_elements`/`max_depth` clamp the
-/// rendered tree breadth-wise (DFS truncated when the element counter hits
-/// the cap) and depth-wise (nodes whose markdown indent would exceed the cap
-/// are omitted). Markdown and the `nodes` vec are truncated identically.
-///
-/// These caps protect against Electron / Obsidian / large web apps
-/// that produce 10k+ element trees and blow context windows.
-pub fn walk_tree_bounded(
-    pid: i32,
-    window_id: Option<u32>,
-    query: Option<&str>,
-    max_elements: usize,
-    max_depth: usize,
-) -> TreeWalkResult {
-    walk_tree_budgeted(
-        pid,
-        window_id,
-        query,
-        max_depth,
-        WalkBudget::nodes_only(max_elements),
-    )
-}
-
-/// [`walk_tree_bounded`] under a caller's [`WalkBudget`]: the walk also stops
+/// `max_depth` and the budget's node cap bound the tree. The walk also stops
 /// when the budget's `timeout_ms` runs out, returning the partial tree. Each
 /// AX call is bounded by the per-element messaging timeout, so the walk
 /// overruns the deadline by at most one attribute read.
-pub fn walk_tree_budgeted(
-    pid: i32,
-    window_id: Option<u32>,
-    query: Option<&str>,
-    max_depth: usize,
-    budget: WalkBudget,
-) -> TreeWalkResult {
-    let window = window_id.map(|id| (id, crate::windows::resolve_window_owner(pid, id)));
-    walk_tree_reaching(pid, window, query, max_depth, budget, true)
-}
-
-/// [`walk_tree_budgeted`] for a resolved window. `every_row` lists every row
-/// of a native table, list or outline. Without it only the rows in view are
-/// walked: each of the others costs round trips of its own, and a long table
-/// keeps thousands of them out of sight.
+///
+/// `every_row` lists every row of a native table, list or outline. Without it
+/// a container that says which rows are in view has only those walked: reading
+/// one of the others can make the application build it, and a long table keeps
+/// thousands of them out of sight.
 pub(crate) fn walk_tree_reaching(
     pid: i32,
     window: Option<(u32, crate::windows::WindowOwner)>,
@@ -1372,13 +1326,18 @@ fn child_walk_depth(role: &str, walk_depth: usize) -> usize {
 /// The children of a table, list or outline without the rows that are out of
 /// view, and how many those were. Headers, columns and anything else that is
 /// not a row stay, in the order the application listed them. A container that
-/// reports no row in view keeps them all: it may not track visibility.
+/// reports no row in view, or one that is not among its children, keeps them
+/// all: what it says is in view cannot be matched to what would be listed.
 fn children_in_view<T: Eq + std::hash::Hash>(
     mut children: Vec<T>,
     rows: Vec<T>,
     visible: &[T],
 ) -> (Vec<T>, usize) {
-    if visible.is_empty() {
+    let matched = {
+        let listed: std::collections::HashSet<&T> = children.iter().collect();
+        visible.iter().all(|row| listed.contains(row))
+    };
+    if visible.is_empty() || !matched {
         return (children, 0);
     }
     let mut hidden: std::collections::HashSet<T> = rows.into_iter().collect();
@@ -1397,8 +1356,8 @@ fn has_rows(role: &str) -> bool {
 
 fn rows_out_of_view_note(count: usize) -> String {
     format!(
-        "{count} row(s) scrolled out of view are not listed. Pass query to search every row, \
-         full_output:true to list them all, or scroll."
+        "{count} row(s) scrolled out of view are not listed. To reach them in the live window, \
+         pass query or full_output:true to get_window_state, or scroll."
     )
 }
 
@@ -1957,6 +1916,25 @@ mod tests {
             children_in_view(children, vec![1, 2, 3, 4, 5], &[1]),
             (vec![1, 90], 2)
         );
+    }
+
+    #[test]
+    fn visible_rows_that_are_not_children_leave_every_child_listed() {
+        let children = vec![1, 2, 3, 90];
+        for (rows, visible) in [
+            // Unknown to the container, alone or beside a real row.
+            (vec![1, 2, 3], vec![99]),
+            (vec![1, 2, 3], vec![1, 99]),
+            // Nested below a row that is itself out of view.
+            (vec![1, 2, 3, 4], vec![4]),
+            (vec![1, 2, 3, 4], vec![3, 4]),
+        ] {
+            assert_eq!(
+                children_in_view(children.clone(), rows, &visible),
+                (children.clone(), 0),
+                "{visible:?}"
+            );
+        }
     }
 
     #[test]
