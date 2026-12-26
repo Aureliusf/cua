@@ -146,13 +146,61 @@ fn valid_window_info(window: &crate::windows::WindowDescription, pid: Option<i32
     pid.is_none_or(|pid| window.pid == pid) && window.bounds.width > 0. && window.bounds.height > 0.
 }
 
+fn cached_dimensions_eligible(info: &crate::windows::WindowDescription, foreground: bool) -> bool {
+    foreground || (info.layer == 0 && info.is_on_screen && info.alpha > 0.0)
+}
+
+fn cached_dimensions_for_window_with(
+    info: &crate::windows::WindowDescription,
+    foreground: bool,
+    cached: impl FnOnce(
+        &crate::windows::WindowDescription,
+    ) -> Option<crate::capture::CachedWindowDimensions>,
+    query_parent: impl FnOnce(&crate::windows::WindowDescription) -> Option<Option<u32>>,
+    is_open_save_panel: impl FnOnce(&crate::windows::WindowDescription) -> bool,
+    has_direct_capture_consent: impl FnOnce() -> bool,
+    screen_recording_granted: impl FnOnce() -> bool,
+) -> Option<(u32, u32)> {
+    if !cached_dimensions_eligible(info, foreground) {
+        return None;
+    }
+    let entry = cached(info)?;
+    if !foreground
+        && (!entry.verified_snapshot
+            || query_parent(info) != Some(None)
+            || is_open_save_panel(info)
+            || !has_direct_capture_consent()
+            || !screen_recording_granted())
+    {
+        return None;
+    }
+    Some(entry.size)
+}
+
+/// Reuse `capture::cached_window_dimensions` (which validates exact
+/// `WindowCaptureIdentity`: mode, PID, layer, visibility, bounds, display, and
+/// backing scale) in both foreground and background modes. In background mode,
+/// off-screen, non-layer-0, transparent, unverified-snapshot, attached-child
+/// (or unreadable-parent), Open/Save panel, unconsented, and ungranted
+/// Screen Recording windows still fall through to `computed_window_size` /
+/// `capture_window_dimensions` (matching `#10390`, `#2237`, and `#9254`).
+fn cached_dimensions_for_window(info: &crate::windows::WindowDescription) -> Option<(u32, u32)> {
+    cached_dimensions_for_window_with(
+        info,
+        cua_driver_core::desktop_state::DesktopMode::foreground(),
+        crate::capture::cached_window_dimensions,
+        crate::capture::query_window_parent_cached,
+        crate::windows::is_open_save_panel,
+        || crate::capture::refuse_without_direct_capture_consent().is_ok(),
+        crate::permissions::status::screen_recording_granted_cached,
+    )
+}
+
 fn resolve_frame_for_info(
     window_id: u32,
     info: &crate::windows::WindowDescription,
 ) -> Result<(WindowPxFrame, bool), PxFrameError> {
-    let cached = cua_driver_core::desktop_state::DesktopMode::foreground()
-        .then(|| crate::capture::cached_window_dimensions(info))
-        .flatten();
+    let cached = cached_dimensions_for_window(info);
     resolve_frame_for_info_with(
         window_id,
         info,
@@ -408,11 +456,7 @@ pub(crate) async fn resolve_or_refuse_with_on_screen(
             window_id,
             crate::windows::on_screen_descriptions,
             crate::windows::describe_window,
-            |info| {
-                cua_driver_core::desktop_state::DesktopMode::foreground()
-                    .then(|| crate::capture::cached_window_dimensions(info))
-                    .flatten()
-            },
+            cached_dimensions_for_window,
             crate::capture::computed_window_size,
             |info| capture_window_dimensions(window_id, info),
         )?;
@@ -656,5 +700,198 @@ mod tests {
             .unwrap_err(),
             PxFrameError::WindowNotFound { window_id: 0 }
         );
+    }
+
+    #[test]
+    fn background_mode_reuses_validated_cached_dimensions_and_rejects_unsafe_windows() {
+        use crate::capture::CachedWindowDimensions;
+
+        let make = |layer, is_on_screen, alpha| crate::windows::WindowDescription {
+            window_id: 77,
+            pid: 42,
+            app_name: "App".into(),
+            title: "Main".into(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen,
+            alpha,
+        };
+        let verified = |size| CachedWindowDimensions {
+            size,
+            verified_snapshot: true,
+        };
+        let unverified = CachedWindowDimensions {
+            size: (800, 600),
+            verified_snapshot: false,
+        };
+
+        // Normal on-screen layer-0 top-level window in background mode with a
+        // verified snapshot, consent, and Screen Recording hits cached dimensions
+        // and skips both `computed_window_size` and `capture_window_dimensions`.
+        let normal = make(0, true, 1.0);
+        let dims = cached_dimensions_for_window_with(
+            &normal,
+            false,
+            |_| Some(verified((800, 600))),
+            |_| Some(None),
+            |_| false,
+            || true,
+            || true,
+        );
+        assert_eq!(dims, Some((800, 600)));
+        let (resolved, captured) = resolve_frame_for_info_with(
+            77,
+            &normal,
+            || dims,
+            || panic!("must not call computed_window_size on cached hit"),
+            || panic!("must not capture on cached hit"),
+        )
+        .expect("resolved from cached dimensions");
+        assert!(!captured);
+        assert_eq!(resolved.scale, 2.0);
+        assert_eq!(resolved.native_size, (800, 600));
+
+        // Mismatched cached dimensions (e.g. parent-sized frame) still fail closed.
+        let mismatch = resolve_frame_for_info_with(
+            77,
+            &normal,
+            || {
+                cached_dimensions_for_window_with(
+                    &normal,
+                    false,
+                    |_| Some(verified((1920, 960))),
+                    |_| Some(None),
+                    |_| false,
+                    || true,
+                    || true,
+                )
+            },
+            || panic!("must not fall back on incoherent cached dimensions"),
+            || panic!("must not capture on incoherent cached dimensions"),
+        );
+        assert!(matches!(mismatch, Err(PxFrameError::FrameMismatch { .. })));
+
+        // Cache miss (identity mismatch in `cached_window_dimensions`) skips all
+        // background hit-path guards.
+        assert_eq!(
+            cached_dimensions_for_window_with(
+                &normal,
+                false,
+                |_| None,
+                |_| panic!("must not query parent on cache miss"),
+                |_| panic!("must not probe Open/Save panel on cache miss"),
+                || panic!("must not check consent on cache miss"),
+                || panic!("must not check Screen Recording on cache miss"),
+            ),
+            None
+        );
+
+        // Unverified cached snapshot fails closed before probing parent/panel/TCC.
+        assert_eq!(
+            cached_dimensions_for_window_with(
+                &normal,
+                false,
+                |_| Some(unverified),
+                |_| panic!("must not query parent for unverified snapshot"),
+                |_| panic!("must not probe Open/Save panel for unverified snapshot"),
+                || panic!("must not check consent for unverified snapshot"),
+                || panic!("must not check Screen Recording for unverified snapshot"),
+            ),
+            None
+        );
+
+        // Attached child/sheet window or unavailable parent query fails closed.
+        for parent in [Some(Some(99)), None] {
+            assert_eq!(
+                cached_dimensions_for_window_with(
+                    &normal,
+                    false,
+                    |_| Some(verified((800, 600))),
+                    |_| parent,
+                    |_| panic!("must not probe Open/Save panel for parent {parent:?}"),
+                    || panic!("must not check consent for parent {parent:?}"),
+                    || panic!("must not check Screen Recording for parent {parent:?}"),
+                ),
+                None
+            );
+        }
+
+        // Open/Save panel fails closed before checking consent or Screen Recording.
+        assert_eq!(
+            cached_dimensions_for_window_with(
+                &normal,
+                false,
+                |_| Some(verified((800, 600))),
+                |_| Some(None),
+                |_| true,
+                || panic!("must not check consent for Open/Save panel"),
+                || panic!("must not check Screen Recording for Open/Save panel"),
+            ),
+            None
+        );
+
+        // Missing direct-capture consent fails closed before checking Screen Recording.
+        assert_eq!(
+            cached_dimensions_for_window_with(
+                &normal,
+                false,
+                |_| Some(verified((800, 600))),
+                |_| Some(None),
+                |_| false,
+                || false,
+                || panic!("must not check Screen Recording without consent"),
+            ),
+            None
+        );
+
+        // Revoked Screen Recording fails closed.
+        assert_eq!(
+            cached_dimensions_for_window_with(
+                &normal,
+                false,
+                |_| Some(verified((800, 600))),
+                |_| Some(None),
+                |_| false,
+                || true,
+                || false,
+            ),
+            None
+        );
+
+        // Non-layer-0, off-screen, and transparent windows are ineligible for
+        // background cached-dimension reuse and skip the cache lookup entirely.
+        for unsafe_win in [make(3, true, 1.0), make(0, false, 1.0), make(0, true, 0.0)] {
+            assert_eq!(
+                cached_dimensions_for_window_with(
+                    &unsafe_win,
+                    false,
+                    |_| panic!("ineligible background window must skip cached lookup"),
+                    |_| panic!("ineligible background window must skip parent lookup"),
+                    |_| panic!("ineligible background window must skip panel lookup"),
+                    || panic!("ineligible background window must skip consent lookup"),
+                    || panic!("ineligible background window must skip Screen Recording lookup"),
+                ),
+                None
+            );
+            // Foreground mode preserves existing unconditional cached reuse
+            // without running background-only guards.
+            assert_eq!(
+                cached_dimensions_for_window_with(
+                    &unsafe_win,
+                    true,
+                    |_| Some(unverified),
+                    |_| panic!("foreground reuse must not query parent"),
+                    |_| panic!("foreground reuse must not probe Open/Save panel"),
+                    || panic!("foreground reuse must not check consent"),
+                    || panic!("foreground reuse must not check Screen Recording"),
+                ),
+                Some((800, 600))
+            );
+        }
     }
 }
